@@ -1045,23 +1045,103 @@ bool SemanticsVisitor::_readAggregateValueFromInitializerList(
             return false;
         }
 
-        for (UInt ee = 0; ee < elementCount; ++ee)
+        // The initializer arguments fill the vector's element slots in order:
+        // an argument that is effectively scalar contributes one element,
+        // while a vector (or a nested initializer list) contributes all of
+        // its components to consecutive slots, so that the resulting layout
+        // does not depend on how the elements were spelled. Element slots
+        // left over when the arguments run out stay default-initialized,
+        // which the IR generation for an initializer list already realizes
+        // by padding with the element type's default value.
+        UInt elementIndex = 0;
+        while (elementIndex < elementCount && ioArgIndex < argCount)
         {
-            Expr* coercedArg = nullptr;
-            bool argResult = _readValueFromInitializerList(
-                toElementType,
-                outToExpr ? &coercedArg : nullptr,
-                fromInitializerListExpr,
-                ioArgIndex);
+            auto arg = fromInitializerListExpr->args[ioArgIndex];
+            auto argType = unwrapModifiedType(arg->type.type);
 
-            // No point in trying further if any argument fails
-            if (!argResult)
-                return false;
-
-            if (coercedArg)
+            // A vector argument contributes one element per component, and a
+            // nested initializer list contributes one element per entry, so
+            // both are read as a whole into a vector of that many elements
+            // and then split across the slots they fill.
+            Type* toArgType = nullptr;
+            UInt argComponentCount = 0;
+            if (auto argVecType = as<VectorExpressionType>(argType))
             {
-                coercedArgs.add(coercedArg);
+                if (auto argConstCount = as<ConstantIntVal>(argVecType->getElementCount()))
+                {
+                    argComponentCount = (UInt)argConstCount->getValue();
+                    toArgType = createVectorType(toElementType, argConstCount);
+                }
             }
+            else if (auto nestedInitListExpr = as<InitializerListExpr>(arg))
+            {
+                argComponentCount = nestedInitListExpr->args.getCount();
+                if (argComponentCount > 0)
+                {
+                    toArgType = createVectorType(
+                        toElementType,
+                        m_astBuilder->getIntVal(
+                            m_astBuilder->getIntType(),
+                            (IntegerLiteralValue)argComponentCount));
+                }
+            }
+
+            // An argument with more components than the slots that remain
+            // cannot be read as a whole; fall back to reading it as a single
+            // element so that the mismatch is reported the same way it is for
+            // a list of scalars that provides too many components.
+            if (!toArgType || elementIndex + argComponentCount > elementCount)
+            {
+                Expr* coercedArg = nullptr;
+                bool argResult = _readValueFromInitializerList(
+                    toElementType,
+                    outToExpr ? &coercedArg : nullptr,
+                    fromInitializerListExpr,
+                    ioArgIndex);
+
+                // No point in trying further if any argument fails
+                if (!argResult)
+                    return false;
+
+                if (coercedArg)
+                {
+                    coercedArgs.add(coercedArg);
+                }
+
+                elementIndex++;
+                continue;
+            }
+
+            Expr* coercedArgExpr = nullptr;
+            if (!_coerce(
+                    CoercionSite::Initializer,
+                    toArgType,
+                    outToExpr ? &coercedArgExpr : nullptr,
+                    arg->type,
+                    arg,
+                    getSink(),
+                    nullptr,
+                    nullptr))
+            {
+                return false;
+            }
+            ioArgIndex++;
+
+            if (outToExpr && coercedArgExpr)
+            {
+                for (UInt ii = 0; ii < argComponentCount; ++ii)
+                {
+                    auto elementExpr = m_astBuilder->create<SwizzleExpr>();
+                    elementExpr->base = coercedArgExpr;
+                    elementExpr->elementIndices.add((uint32_t)ii);
+                    elementExpr->type = QualType(toElementType);
+                    elementExpr->loc = arg->loc;
+                    elementExpr->checked = true;
+                    coercedArgs.add(elementExpr);
+                }
+            }
+
+            elementIndex += argComponentCount;
         }
     }
     else if (auto toCoopVectorType = as<CoopVectorExpressionType>(toType))
@@ -1410,25 +1490,44 @@ bool SemanticsVisitor::_coerceInitializerList(
         !canCoerce(toType, fromInitializerListExpr->type, nullptr))
         return _failedCoercion(toType, outToExpr, fromInitializerListExpr, getSink());
 
-    // Try to invoke the user-defined constructor if it exists. This call will
-    // report error diagnostics if the used-defined constructor exists but does not
-    // match the initialize list.
-    if (createInvokeExprForExplicitCtor(toType, fromInitializerListExpr, outToExpr))
-    {
-        return true;
-    }
+    // A builtin `vector` target with a statically known element count is
+    // initialized from a braced list as an aggregate instead: the listed
+    // components fill its element slots in order (a listed vector
+    // contributing all of its components), and unspecified trailing slots
+    // get the element type's default value. Resolving the list as a
+    // constructor call would let an implicit scalar-to-vector conversion
+    // match an overload like `__init(vector<T,2>, vector<T,2>)` for
+    // `{ 1, int2(2, 3) }`, silently duplicating the scalar, and would pad
+    // the tail differently depending on how the same components were
+    // spelled. A vector whose element count is not statically known (e.g. a
+    // generic `vector<T, N>`) cannot be filled slot by slot, so it keeps
+    // going through the constructors.
+    bool isStaticallySizedVector = false;
+    if (auto toVectorType = as<VectorExpressionType>(unwrapModifiedType(toType)))
+        isStaticallySizedVector = as<ConstantIntVal>(toVectorType->getElementCount()) != nullptr;
 
-    // Try to invoke the synthesized constructor if it exists
-    if (createInvokeExprForSynthesizedCtor(toType, fromInitializerListExpr, outToExpr))
+    if (!isStaticallySizedVector)
     {
-        return true;
-    }
+        // Try to invoke the user-defined constructor if it exists. This call will
+        // report error diagnostics if the used-defined constructor exists but does not
+        // match the initialize list.
+        if (createInvokeExprForExplicitCtor(toType, fromInitializerListExpr, outToExpr))
+        {
+            return true;
+        }
 
-    // Finally, allow selected abstract wrapper types to surface a common
-    // default constructor through their facets.
-    if (createCtorInvokeExprForAbstractType(toType, fromInitializerListExpr, outToExpr))
-    {
-        return true;
+        // Try to invoke the synthesized constructor if it exists
+        if (createInvokeExprForSynthesizedCtor(toType, fromInitializerListExpr, outToExpr))
+        {
+            return true;
+        }
+
+        // Finally, allow selected abstract wrapper types to surface a common
+        // default constructor through their facets.
+        if (createCtorInvokeExprForAbstractType(toType, fromInitializerListExpr, outToExpr))
+        {
+            return true;
+        }
     }
 
     // We will fall back to the legacy logic of initialize list.
